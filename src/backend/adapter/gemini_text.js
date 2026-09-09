@@ -1,3 +1,4 @@
+// src/backend/adapter/gemini_text.js
 /**
  * @fileoverview Google Gemini 文本生成适配器
  */
@@ -17,8 +18,13 @@ import {
 } from '../utils/index.js';
 import { logger } from '../../utils/logger.js';
 
-// --- 配置常量 ---
+// --- Configuration constants ---
 const TARGET_URL = 'https://gemini.google.com/app?hl=en';
+
+// --- Session continuity cache ---
+// Maps conversationId → { page, chatUrl }
+// Gemini URLs look like: https://gemini.google.com/app/<session_id>
+const sessionCache = new Map();
 
 async function clickGeminiSend(page, inputLocator, sendBtnLocator, meta = {}) {
     const waitForEnabled = async (locator, timeout = 5000) => {
@@ -67,29 +73,48 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
     const waitTimeout = config?.backend?.pool?.waitTimeout ?? 120000;
     const inputLocator = page.getByRole('textbox');
     const sendBtnLocator = page.getByRole('button', { name: 'Send message' });
+    const conversationId = meta.conversationId || null;
 
     try {
-        logger.info('适配器', '开启新会话...', meta);
-        await gotoWithCheck(page, TARGET_URL);
+        // --- Session continuity ---
+        const cached = conversationId ? sessionCache.get(conversationId) : null;
+        if (cached && cached.page === page) {
+            const currentUrl = page.url();
+            // Gemini session URLs: gemini.google.com/app/<id> (not just /app)
+            if (currentUrl.includes('gemini.google.com/app/') &&
+                !currentUrl.endsWith('app?hl=en') &&
+                !currentUrl.endsWith('app/') &&
+                currentUrl === cached.chatUrl) {
+                logger.info('gemini_text', 'Reusing existing chat session (same URL)', meta);
+            } else {
+                logger.info('gemini_text', 'Navigating back to cached chat URL', { ...meta, chatUrl: cached.chatUrl });
+                await gotoWithCheck(page, cached.chatUrl);
+            }
+        } else {
+            logger.info('gemini_text', 'Opening new chat...', meta);
+            await gotoWithCheck(page, TARGET_URL);
+        }
+
+        const isSessionReuse = !!(cached && cached.page === page);
 
         const useTempChat = config?.backend?.adapter?.gemini_text?.temporaryChat || false;
-        if (useTempChat) {
+        if (useTempChat && !isSessionReuse) {
             try {
-                logger.debug('适配器', '尝试点击 Temporary chat...', meta);
+                logger.debug('gemini_text', 'Clicking Temporary chat...', meta);
                 const tempChatBtn = page.getByRole('button', { name: 'Temporary chat' });
                 await safeClick(page, tempChatBtn, { bias: 'button', timeout: 3000 });
             } catch (e) {
-                logger.debug('适配器', '未找到 Temporary chat 按钮或点击失败，忽略', meta);
+                logger.debug('gemini_text', 'Temporary chat button not found or click failed, ignoring', meta);
             }
         }
 
-        // 1. 等待输入框加载
+        // 1. Wait for the input box to load
         await waitForInput(page, inputLocator, { click: false });
 
-        // 2. 上传图片
-        if (imgPaths && imgPaths.length > 0) {
-            logger.info('适配器', `开始上传 ${imgPaths.length} 张图片...`, meta);
-            logger.debug('适配器', '点击加号按钮...', meta);
+        // 2. Upload images (skip on session reuse — already uploaded from first turn)
+        if (imgPaths && imgPaths.length > 0 && !isSessionReuse) {
+            logger.info('gemini_text', `Uploading ${imgPaths.length} image(s)...`, meta);
+            logger.debug('gemini_text', 'Clicking upload menu button...', meta);
             const uploadMenuBtn = page.getByRole('button', { name: 'Open upload file menu' });
             await safeClick(page, uploadMenuBtn, { bias: 'button' });
 
@@ -102,44 +127,39 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
                         url.includes('upload_id=');
                 }
             }, meta);
-            logger.info('适配器', '图片上传完成', meta);
+            logger.info('gemini_text', 'Image upload complete', meta);
         }
 
-        // 3. 输入提示词
-        logger.info('适配器', '输入提示词...', meta);
+        // 3. Type the prompt
+        logger.info('gemini_text', 'Typing prompt...', meta);
         await safeClick(page, inputLocator, { bias: 'input' });
         await humanType(page, inputLocator, prompt);
 
-        // 4. 选择模型
-        if (modelId) {
+        // 4. Select model (skip on session reuse — already selected)
+        if (modelId && !isSessionReuse) {
             try {
-                logger.debug('适配器', `准备选择模型: ${modelId}`, meta);
+                logger.debug('gemini_text', `Preparing to select model: ${modelId}`, meta);
 
-                // 点击打开模型选择菜单
+                // Click to open the model picker menu
                 const modePickerBtn = page.getByRole('button', { name: 'Open mode picker' });
                 await safeClick(page, modePickerBtn, { bias: 'button' });
                 await sleep(300, 500);
 
-                // 获取所有 menuitem 选项的文本
+                // Get all menuitem option texts
                 const menuItemsLocator = page.getByRole('menuitem');
                 const menuItemsCount = await menuItemsLocator.count();
 
                 if (menuItemsCount === 0) {
-                    logger.warn('适配器', '未找到模型选项，使用默认模型', meta);
+                    logger.warn('gemini_text', 'No model options found, using default model', meta);
                 } else {
-                    // 获取所有选项的文本（去除前后空白）
                     const itemTexts = await menuItemsLocator.allTextContents();
+                    logger.debug('gemini_text', `Available model options: [${itemTexts.map(t => t.trim()).join('], [')}]`, meta);
 
-                    logger.debug('适配器', `可用模型选项: [${itemTexts.map(t => t.trim()).join('], [')}]`, meta);
-
-                    // 判断是否有 Pro 选项
+                    // Check if a Pro option exists
                     const hasPro = itemTexts.some(text => text.trim().startsWith('Pro'));
 
-                    // 确定要选择的目标选项文本前缀
                     let targetPrefix = null;
-
                     if (hasPro) {
-                        // 有 Pro 选项的情况
                         if (modelId === 'gemini-3.1-pro') {
                             targetPrefix = 'Pro';
                         } else if (modelId === 'gemini-3.1-flash-thinking') {
@@ -148,7 +168,7 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
                             targetPrefix = 'Fast';
                         }
                     } else {
-                        // 没有 Pro 选项的情况
+                        // No Pro option available
                         if (modelId === 'gemini-3.1-pro' || modelId === 'gemini-3.1-flash-thinking') {
                             targetPrefix = 'Thinking';
                         } else {
@@ -156,32 +176,27 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
                         }
                     }
 
-                    logger.debug('适配器', `目标模型前缀: "${targetPrefix}"`, meta);
+                    logger.debug('gemini_text', `Target model prefix: "${targetPrefix}"`, meta);
 
-                    // 使用 locator 直接定位目标选项（避免缓存元素引用导致 detached 错误）
                     const targetItem = menuItemsLocator.filter({ hasText: new RegExp(`^\\s*${targetPrefix}`) }).first();
 
                     if (await targetItem.count() > 0) {
                         const selectedText = (await targetItem.textContent() || '').trim();
                         await safeClick(page, targetItem, { bias: 'button' });
-                        logger.info('适配器', `已选择模型: "${selectedText}"`, meta);
+                        logger.info('gemini_text', `Model selected: "${selectedText}"`, meta);
                     } else {
-                        logger.warn('适配器', `未找到匹配的模型选项 (${targetPrefix})，使用默认模型`, meta);
-                        // 按 Escape 关闭菜单
+                        logger.warn('gemini_text', `No matching model option found (${targetPrefix}), using default`, meta);
                         await page.keyboard.press('Escape');
                     }
                 }
             } catch (e) {
-                logger.warn('适配器', `模型选择失败: ${e.message}，继续使用默认模型`, meta);
-                // 尝试关闭可能打开的菜单
-                try {
-                    await page.keyboard.press('Escape');
-                } catch { }
+                logger.warn('gemini_text', `Model selection failed: ${e.message}, using default model`, meta);
+                try { await page.keyboard.press('Escape'); } catch { }
             }
         }
 
-        // 5. 先启动 API 监听
-        logger.debug('适配器', '启动 API 监听...', meta);
+        // 5. Arm API listener BEFORE sending
+        logger.debug('gemini_text', 'Arming API listener...', meta);
         const apiResponsePromise = waitApiResponse(page, {
             urlMatch: 'assistant.lamda.BardFrontendService/StreamGenerate',
             method: 'POST',
@@ -189,13 +204,13 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
             meta
         });
 
-        // 6. 发送提示词
-        logger.info('适配器', '发送提示词...', meta);
+        // 6. Send the prompt
+        logger.info('gemini_text', 'Sending prompt...', meta);
         await clickGeminiSend(page, inputLocator, sendBtnLocator, meta);
 
-        logger.info('适配器', '等待生成结果...', meta);
+        logger.info('gemini_text', 'Waiting for response...', meta);
 
-        // 7. 等待 API 响应
+        // 7. Wait for the API response
         let apiResponse;
         try {
             apiResponse = await apiResponsePromise;
@@ -205,32 +220,45 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
             throw e;
         }
 
-        // 检查 HTTP 错误
+        // Check for HTTP errors
         const httpError = normalizeHttpError(apiResponse);
         if (httpError) {
-            logger.error('适配器', `API 返回错误: ${httpError.error}`, meta);
-            return { error: `API 返回错误: ${httpError.error}` };
+            logger.error('gemini_text', `API returned error: ${httpError.error}`, meta);
+            return { error: `API error: ${httpError.error}` };
         }
 
-        // 6. 解析响应体
+        // --- Capture the canonical chat URL for session continuity ---
+        // Gemini redirects to gemini.google.com/app/<session_id> after first message
+        if (conversationId) {
+            const chatUrl = page.url();
+            // Must be a specific session URL, not the generic /app landing page
+            if (chatUrl.includes('gemini.google.com/app/') &&
+                !chatUrl.endsWith('app?hl=en') &&
+                !chatUrl.endsWith('app/')) {
+                sessionCache.set(conversationId, { page, chatUrl });
+                logger.debug('gemini_text', `Cached chat URL for conversationId=${conversationId}: ${chatUrl}`, meta);
+            }
+        }
+
+        // 8. Parse the response body
         const bodyBuffer = await apiResponse.body();
-        logger.debug('适配器', `收到响应体，字节数: ${bodyBuffer.length}`, meta);
+        logger.debug('gemini_text', `Response body received (${bodyBuffer.length} bytes)`, meta);
 
         const { text, reasoning } = getFinalAiTextFromResponse(bodyBuffer);
 
         if (text) {
-            logger.info('适配器', `解析成功，文本长度: ${text.length}，思考长度: ${reasoning?.length || 0}`, meta);
+            logger.info('gemini_text', `Parse succeeded, text length: ${text.length}, reasoning length: ${reasoning?.length || 0}`, meta);
             return reasoning ? { text, reasoning } : { text };
         } else {
-            return { error: '未能从响应中提取文本' };
+            return { error: 'Failed to extract text from response' };
         }
 
     } catch (err) {
         const pageError = normalizePageError(err, meta);
         if (pageError) return pageError;
 
-        logger.error('适配器', '生成任务失败', { ...meta, error: err.message });
-        return { error: `生成任务失败: ${err.message}` };
+        logger.error('gemini_text', 'Generation failed', { ...meta, error: err.message });
+        return { error: `Generation failed: ${err.message}` };
     } finally { }
 }
 

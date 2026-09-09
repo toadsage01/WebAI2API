@@ -1,3 +1,4 @@
+// src/server/api/openai/routes.js
 /**
  * @fileoverview OpenAI 兼容 API 路由
  * @description 处理 /v1 路径下的所有 API 请求
@@ -122,7 +123,7 @@ export function createOpenAIRouter(context) {
                 return;
             }
 
-            const { prompt, imagePaths, modelId, modelName } = parseResult.data;
+            const { prompt, imagePaths, modelId, modelName, conversationId } = parseResult.data;
             const reasoning = data.reasoning === true;
 
             logger.info('服务器', `[队列] 请求入队: ${prompt.slice(0, 100)}...`, { id: requestId, images: imagePaths.length });
@@ -137,7 +138,8 @@ export function createOpenAIRouter(context) {
                 modelName,
                 id: requestId,
                 isStreaming,
-                reasoning
+                reasoning,
+                conversationId       // ← flows through to adapter via meta
             });
 
         } catch (err) {

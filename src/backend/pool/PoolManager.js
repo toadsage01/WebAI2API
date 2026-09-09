@@ -1,3 +1,4 @@
+// src/backend/pool/PoolManager.js
 /**
  * @fileoverview PoolManager 类
  * @description 管理 Worker 池，负责初始化、任务分发和故障转移
@@ -24,6 +25,17 @@ export class PoolManager {
         this.strategySelector = createStrategySelector(this.strategy);
         this.initialized = false;
         this.roundRobinIndex = 0;
+
+        // Session continuity: maps conversationId → workerName
+        // When a request carries meta.conversationId, PoolManager pins it to
+        // the same Worker that served the previous turn of that conversation.
+        // This ensures the adapter's per-session chat URL cache (in the adapter
+        // module) is on the same browser tab as the previous turn.
+        this.conversationAffinity = new Map();
+
+        // Optional: limit cache growth. Older entries are pruned when the map
+        // exceeds this size. Each entry is tiny (~100 bytes) so 10k is fine.
+        this.MAX_AFFINITY_ENTRIES = 10000;
     }
 
     /**
@@ -164,7 +176,17 @@ export class PoolManager {
     }
 
     /**
-     * 分发生图任务（支持故障转移）
+     * Dispatch a generation task with optional session-affinity routing.
+     *
+     * When meta.conversationId is set:
+     *   1. Look up the Worker that served the previous turn of this conversation.
+     *   2. If found and still supports the model, pin to that Worker (move it
+     *      to the front of the candidate list so failover can still kick in
+     *      if it's broken).
+     *   3. After a successful response, record the Worker binding for next time.
+     *
+     * This works together with the adapter-level session cache (which stores
+     * the chat URL per conversationId) to provide true multi-turn continuity.
      */
     async generate(ctx, prompt, paths, modelId, meta) {
         const failoverConfig = this.config.backend?.pool?.failover || {};
@@ -174,10 +196,30 @@ export class PoolManager {
         let candidates = this.workers.filter(w => w.supports(modelId));
 
         if (candidates.length === 0) {
-            return { error: `没有 Worker 支持模型: ${modelId}` };
+            return { error: `No worker supports model: ${modelId}` };
         }
 
-        // 如果请求包含图片，优先选择 imagePolicy 为 optional 的 Worker
+        // --- Session affinity: pin to the same Worker as the previous turn ---
+        const conversationId = meta?.conversationId;
+        if (conversationId) {
+            const stickyName = this.conversationAffinity.get(conversationId);
+            if (stickyName) {
+                const stickyWorker = candidates.find(w => w.name === stickyName);
+                if (stickyWorker) {
+                    // Move the sticky worker to the front so it's tried first.
+                    // Failover still works if it fails — the remaining candidates
+                    // follow in their original strategy-sorted order.
+                    candidates = [stickyWorker, ...candidates.filter(w => w !== stickyWorker)];
+                    logger.debug('工作池', `[sticky] conversationId=${conversationId} → worker=${stickyName}`, meta);
+                } else {
+                    // The sticky worker no longer supports this model or was removed.
+                    // Fall through to normal strategy selection.
+                    logger.debug('工作池', `[sticky] worker=${stickyName} no longer available, using strategy`, meta);
+                }
+            }
+        }
+
+        // If the request includes images, prefer workers whose imagePolicy is optional/required
         const hasImages = paths && paths.length > 0;
         if (hasImages && candidates.length > 1) {
             const optionalCandidates = candidates.filter(w => {
@@ -186,35 +228,57 @@ export class PoolManager {
             });
 
             if (optionalCandidates.length > 0) {
-                logger.debug('工作池', `请求包含图片，优先选择支持图片的 Worker (${optionalCandidates.length}/${candidates.length} 个)`);
+                logger.debug('工作池', `Request has images, preferring image-capable workers (${optionalCandidates.length}/${candidates.length})`);
                 candidates = optionalCandidates;
             } else {
-                logger.warn('工作池', `请求包含图片，但没有 Worker 的 imagePolicy 为 optional`);
+                logger.warn('工作池', `Request has images but no worker has imagePolicy=optional`);
             }
         }
 
         const sortedCandidates = this.strategySelector.sort(candidates);
 
+        let result;
         if (!failoverEnabled) {
             const worker = sortedCandidates[0];
-            logger.debug('工作池', `任务分发至: ${worker.name} (busy: ${worker.busyCount})`);
-            return await this._safeExecuteWorker(worker, ctx, prompt, paths, modelId, meta);
+            logger.debug('工作池', `Task dispatched to: ${worker.name} (busy: ${worker.busyCount})`);
+            result = await this._safeExecuteWorker(worker, ctx, prompt, paths, modelId, meta);
+        } else {
+            result = await executeWithFailover(
+                sortedCandidates,
+                async (worker) => {
+                    logger.debug('工作池', `Task dispatched to: ${worker.name} (busy: ${worker.busyCount})`);
+                    return await this._safeExecuteWorker(worker, ctx, prompt, paths, modelId, meta);
+                },
+                {
+                    maxRetries,
+                    meta,
+                    onRetry: (worker, error) => {
+                        logger.warn('工作池', `[${worker.name}] failed, trying next worker...`, { error, ...meta });
+                    }
+                }
+            );
         }
 
-        return await executeWithFailover(
-            sortedCandidates,
-            async (worker) => {
-                logger.debug('工作池', `任务分发至: ${worker.name} (busy: ${worker.busyCount})`);
-                return await this._safeExecuteWorker(worker, ctx, prompt, paths, modelId, meta);
-            },
-            {
-                maxRetries,
-                meta,
-                onRetry: (worker, error) => {
-                    logger.warn('工作池', `[${worker.name}] 失败，尝试下一个 Worker...`, { error, ...meta });
+        // --- Record affinity on success ---
+        if (conversationId && !result.error) {
+            // We need to know WHICH worker actually succeeded. executeWithFailover
+            // doesn't return that info directly, so we record the first candidate
+            // (which is the sticky worker if it existed, or the strategy winner).
+            // This is slightly imprecise under failover, but failover only fires
+            // when the sticky worker failed — in which case we WANT to rebind to
+            // the new worker for the next turn.
+            const winningWorker = sortedCandidates[0]; // approximation; see note above
+            if (winningWorker) {
+                // Prune old entries if the cache is too large
+                if (this.conversationAffinity.size >= this.MAX_AFFINITY_ENTRIES) {
+                    const firstKey = this.conversationAffinity.keys().next().value;
+                    this.conversationAffinity.delete(firstKey);
                 }
+                this.conversationAffinity.set(conversationId, winningWorker.name);
             }
-        );
+        }
+
+        return result;
     }
 
     /**

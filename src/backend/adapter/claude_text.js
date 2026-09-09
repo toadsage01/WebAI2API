@@ -1,5 +1,24 @@
+// src/backend/adapter/claude_text.js
 /**
- * @fileoverview Claude.ai 文本生成适配器
+ * @fileoverview Claude.ai text adapter — SSE-intercepting version.
+ *
+ * Targets https://claude.ai/new
+ *
+ * Flow:
+ *   1. Navigate to https://claude.ai/new
+ *   2. Wait for the contenteditable input
+ *   3. Type the prompt
+ *   4. Arm an SSE listener on /api/organizations/<org>/chat_conversations/<conv>/completion
+ *      BEFORE pressing Enter
+ *   5. Send the prompt
+ *   6. Parse the Anthropic-style SSE events (content_block_delta, message_stop, etc.)
+ *   7. Return { text, reasoning? }
+ *
+ * Authentication: requires a logged-in claude.ai account.
+ * Run `npm start -- -login=claude` once to persist cookies.
+ *
+ * NOTE: This adapter does NOT support image input — Claude.ai's web UI
+ * accepts images but the upload flow is brittle and changes often.
  */
 
 import {
@@ -9,188 +28,235 @@ import {
 } from '../engine/utils.js';
 import {
     normalizePageError,
+    normalizePageError as _npe,
     waitForInput,
     gotoWithCheck
 } from '../utils/index.js';
 import { logger } from '../../utils/logger.js';
+import { createPageCloseWatcher } from '../engine/utils.js';
 
 const TARGET_URL = 'https://claude.ai/new';
 const INPUT_SELECTOR = '[contenteditable="true"], textarea';
 
-async function selectModel(page, modelConfig, meta = {}) {
-    const codeName = modelConfig?.codeName;
+/**
+ * Select a Claude model (Sonnet, Haiku, Opus) via the UI.
+ */
+async function selectModel(page, codeName, meta = {}) {
     if (!codeName) return false;
-
     try {
         const candidates = [
             page.locator('[data-testid*="model" i]').filter({ hasText: /Claude|Sonnet|Haiku|Opus/i }),
             page.getByRole('button', { name: /Claude|Sonnet|Haiku|Opus|model/i }),
-            page.locator('button').filter({ hasText: /Claude|Sonnet|Haiku|Opus/i })
+            page.locator('button').filter({ hasText: /Sonnet|Haiku|Opus/i })
         ];
-
-        let modelSelectorBtn = null;
-        for (const candidate of candidates) {
-            if (await candidate.count().catch(() => 0)) {
-                modelSelectorBtn = candidate.first();
-                break;
-            }
+        let btn = null;
+        for (const c of candidates) {
+            if (await c.count().catch(() => 0)) { btn = c.first(); break; }
         }
-
-        if (!modelSelectorBtn) {
-            logger.debug('适配器', '未找到 Claude 模型选择器，使用当前默认模型', meta);
+        if (!btn) {
+            logger.debug('claude_text', 'Model picker not found, using default', meta);
             return false;
         }
+        await safeClick(page, btn, { bias: 'button', timeout: 5000 });
+        await sleep(400, 700);
 
-        await safeClick(page, modelSelectorBtn, { bias: 'button', timeout: 5000 });
-        await sleep(500, 800);
-
-        const targetItem = page.getByRole('menuitem', { name: new RegExp(codeName, 'i') })
+        const item = page
+            .getByRole('menuitem', { name: new RegExp(codeName, 'i') })
             .or(page.getByRole('option', { name: new RegExp(codeName, 'i') }))
-            .or(page.locator('[role="menuitem"], [role="option"], button').filter({ hasText: new RegExp(codeName, 'i') }))
+            .or(page.locator('[role="menuitem"], [role="option"], button')
+                .filter({ hasText: new RegExp(codeName, 'i') }))
             .first();
 
-        if (await targetItem.count().catch(() => 0)) {
-            logger.info('适配器', `正在选择模型: ${codeName}`, meta);
-            await safeClick(page, targetItem, { bias: 'button', timeout: 5000 });
-            await sleep(300, 500);
+        if (await item.count().catch(() => 0)) {
+            await safeClick(page, item, { bias: 'button', timeout: 5000 });
+            logger.info('claude_text', `Model selected: ${codeName}`, meta);
+            await sleep(200, 400);
             return true;
         }
-
-        logger.debug('适配器', `未找到 Claude 模型 ${codeName}，使用当前默认模型`, meta);
-        await page.keyboard.press('Escape').catch(() => { });
+        logger.debug('claude_text', `Model "${codeName}" not found, using default`, meta);
+        await page.keyboard.press('Escape').catch(() => {});
         return false;
     } catch (e) {
-        logger.warn('适配器', `选择 Claude 模型失败: ${e.message}，使用当前默认模型`, meta);
-        await page.keyboard.press('Escape').catch(() => { });
+        logger.warn('claude_text', `Model select failed: ${e.message}`, meta);
+        await page.keyboard.press('Escape').catch(() => {});
         return false;
     }
 }
 
 async function clickSend(page, inputLocator, meta = {}) {
     const candidates = [
-        page.locator('[data-testid*="send" i]').last(),
-        page.getByRole('button', { name: /send|发送/i }).last(),
-        page.locator('button[aria-label*="Send"], button[aria-label*="send"], button[aria-label*="发送"]').last()
+        page.locator('[data-testid="send-button"]').last(),
+        page.getByRole('button', { name: /send|Send/i }).last(),
+        page.locator('button[aria-label*="Send" i], button[type="submit"]').last()
     ];
-
-    for (const locator of candidates) {
+    for (const loc of candidates) {
         try {
-            await locator.waitFor({ state: 'visible', timeout: 5000 });
-            if (!(await locator.isEnabled().catch(() => false))) continue;
-            await locator.click({ force: true, timeout: 5000 });
+            await loc.waitFor({ state: 'visible', timeout: 5000 });
+            if (!(await loc.isEnabled().catch(() => false))) continue;
+            await loc.click({ force: true, timeout: 5000 });
             return;
         } catch (e) {
-            logger.debug('适配器', `Claude 发送按钮候选失败: ${e.message}`, meta);
+            logger.debug('claude_text', `Send button candidate failed: ${e.message}`, meta);
         }
     }
-
-    logger.warn('适配器', 'Claude 发送按钮点击失败，尝试键盘 Enter 发送', meta);
+    logger.warn('claude_text', 'Send button not clickable, falling back to Enter', meta);
     await safeClick(page, inputLocator, { bias: 'input', timeout: 5000 });
     await page.keyboard.press('Enter');
 }
 
-function extractClaudeAssistantText(promptText = '') {
-    const rejectExact = new Set(['Claude', 'Thinking', '思考中']);
-    const clean = (value) => (value || '')
-        .replace(/^Claude said:\s*/i, '')
-        .replace(/ /g, ' ')
-        .trim();
-    const acceptable = (value) => {
-        const text = clean(value);
-        if (!text || rejectExact.has(text)) return '';
-        if (promptText && text === clean(promptText)) return '';
-        if (/^(Claude|Thinking|思考中)\s*$/i.test(text)) return '';
-        return text;
-    };
+/**
+ * Wait for and capture Claude's streaming SSE completion response.
+ * Implementation mirrors backend/utils/page.js waitApiResponse but is inlined
+ * here because Claude's endpoint URL contains a dynamic conversation ID that
+ * we don't know until after sending — so we match on a URL substring instead.
+ *
+ * @param {import('playwright-core').Page} page
+ * @param {number} timeout - milliseconds
+ * @param {object} meta
+ * @returns {Promise<Buffer>} The full SSE response body as a Buffer.
+ */
+async function waitForClaudeSSE(page, timeout, meta = {}) {
+    const pageWatcher = createPageCloseWatcher(page);
 
-    const selectors = [
-        '[data-testid*="assistant" i]',
-        '[data-message-author-role="assistant"]',
-        '[class*="assistant" i]',
-        '[class*="message" i]'
-    ];
+    return new Promise((resolve, reject) => {
+        let timerId = setTimeout(() => {
+            cleanup();
+            reject(new Error(`API_TIMEOUT: Timed out waiting for Claude SSE response (${Math.round(timeout / 1000)}s)`));
+        }, timeout);
 
-    const seen = new Set();
-    const candidates = [];
-    for (const selector of selectors) {
-        for (const node of document.querySelectorAll(selector)) {
-            if (!seen.has(node)) {
-                seen.add(node);
-                candidates.push(node);
+        const onResponse = async (response) => {
+            try {
+                const url = response.url();
+                const method = response.request().method();
+                const status = response.status();
+
+                // Claude's completion endpoint pattern.
+                if (!url.includes('/chat_conversations/') || !url.includes('/completion')) return;
+                if (method !== 'POST') return;
+                if (status !== 200 && status < 400) return;
+
+                // Match found — wait for the request to finish streaming.
+                page.off('response', onResponse);
+                const request = response.request();
+
+                const onFinish = async (req) => {
+                    if (req !== request) return;
+                    if (timerId) { clearTimeout(timerId); timerId = null; }
+                    page.off('requestfinished', onFinish);
+                    page.off('requestfailed', onFail);
+                    pageWatcher.cleanup();
+                    try {
+                        const body = await response.body();
+                        resolve(body);
+                    } catch (e) {
+                        reject(new Error(`Failed to read Claude response body: ${e.message}`));
+                    }
+                };
+                const onFail = (req) => {
+                    if (req !== request) return;
+                    if (timerId) { clearTimeout(timerId); timerId = null; }
+                    page.off('requestfinished', onFinish);
+                    page.off('requestfailed', onFail);
+                    pageWatcher.cleanup();
+                    reject(new Error('NETWORK_FAILED: Claude request failed'));
+                };
+                page.on('requestfinished', onFinish);
+                page.on('requestfailed', onFail);
+            } catch (e) {
+                // Swallow — the matcher will keep trying on the next response.
             }
-        }
-    }
+        };
 
-    for (let i = candidates.length - 1; i >= 0; i--) {
-        const node = candidates[i];
-        const preferred = Array.from(node.querySelectorAll('.prose, .markdown, [data-testid*="content" i]'));
-        for (let j = preferred.length - 1; j >= 0; j--) {
-            const text = acceptable(preferred[j].innerText || preferred[j].textContent);
-            if (text) return text;
-        }
+        const cleanup = () => {
+            if (timerId) { clearTimeout(timerId); timerId = null; }
+            page.off('response', onResponse);
+            pageWatcher.cleanup();
+        };
 
-        const text = acceptable(node.innerText || node.textContent);
-        if (text) return text;
-    }
+        page.on('response', onResponse);
 
-    return '';
-}
-
-function isClaudeGenerating() {
-    const text = document.body.innerText || '';
-    if (/Thinking\.\.\.|Thinking…|思考中|Claude is responding|正在回复/.test(text)) return true;
-    const buttons = Array.from(document.querySelectorAll('button'));
-    return buttons.some((button) => {
-        const label = `${button.getAttribute('aria-label') || ''} ${button.innerText || button.textContent || ''}`;
-        return /stop|停止|cancel|取消/i.test(label);
+        // Also race against page close/crash.
+        pageWatcher.promise.catch((err) => {
+            if (timerId) { clearTimeout(timerId); timerId = null; }
+            cleanup();
+            reject(err);
+        });
     });
 }
 
+/**
+ * Parse Claude's Anthropic-style SSE body.
+ *
+ * Event shapes (simplified):
+ *   event: completion
+ *   data: {"completion":"Hello","stop_reason":null,...}
+ *
+ *   event: content_block_delta
+ *   data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"world"}}
+ *
+ *   event: content_block_delta
+ *   data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"..."}}
+ *
+ *   event: message_stop
+ *   data: {"type":"message_stop"}
+ *
+ * Newer Claude.ai builds may emit raw text deltas with type "completion".
+ * We handle all of them.
+ */
+function parseClaudeSSE(bodyText) {
+    let text = '';
+    let reasoning = '';
+    let currentEvent = '';
 
-function normalizeClaudeFinalText(value) {
-    let text = (value || '').trim();
-    text = text.replace(/^Claude responded:\s*/i, '').trim();
-    const lines = text.split('\n')
-        .map(line => line.trim())
-        .filter(line => line && !/^Thought for\s+\d+s$/i.test(line));
-    if (lines.length >= 2 && lines[0] === lines[1]) lines.shift();
-    return lines.join('\n').trim();
-}
+    for (const rawLine of bodyText.split('\n')) {
+        const line = rawLine.replace(/\r$/, '');
 
-async function waitForFinalText(page, waitTimeout, prompt, meta = {}) {
-    const domWaitTimeout = Math.min(waitTimeout, 180000);
-    await page.waitForFunction(extractClaudeAssistantText, prompt, { timeout: domWaitTimeout }).catch(() => { });
-
-    let finalText = '';
-    let lastText = '';
-    let stableCount = 0;
-    const startedAt = Date.now();
-
-    while (Date.now() - startedAt < domWaitTimeout) {
-        const currentText = await page.evaluate(extractClaudeAssistantText, prompt).catch(() => '');
-        const generating = await page.evaluate(isClaudeGenerating).catch(() => false);
-
-        if (currentText && currentText === lastText && !generating) {
-            stableCount++;
-        } else {
-            stableCount = 0;
-            lastText = currentText || lastText || '';
+        if (line.startsWith('event:')) {
+            currentEvent = line.slice(6).trim();
+            continue;
         }
+        if (!line.startsWith('data:')) continue;
 
-        if (lastText && !generating && stableCount >= 5) {
-            finalText = lastText;
-            break;
+        const payload = line.slice(5).trim();
+        if (!payload || payload === '[DONE]') continue;
+
+        try {
+            const obj = JSON.parse(payload);
+
+            // Legacy "completion" event
+            if (typeof obj.completion === 'string') {
+                text += obj.completion;
+            }
+
+            // Anthropic content_block_delta
+            if (obj.type === 'content_block_delta' && obj.delta) {
+                if (obj.delta.type === 'text_delta' && typeof obj.delta.text === 'string') {
+                    text += obj.delta.text;
+                }
+                if (obj.delta.type === 'thinking_delta' && typeof obj.delta.thinking === 'string') {
+                    reasoning += obj.delta.thinking;
+                }
+            }
+
+            // Some builds send plain text deltas
+            if (currentEvent === 'completion' && typeof obj.text === 'string') {
+                text += obj.text;
+            }
+
+            // message_stop / ping / error events are ignored (we only care about content)
+            if (obj.type === 'error') {
+                return { text, reasoning, error: obj.error?.message || 'Claude stream error' };
+            }
+        } catch {
+            // Not JSON — skip.
         }
-
-        await sleep(1200, 1600);
     }
-
-    if (!finalText) finalText = lastText || await page.evaluate(extractClaudeAssistantText, prompt).catch(() => '');
-    finalText = normalizeClaudeFinalText(finalText);
-    if (finalText) logger.info('适配器', `Claude DOM 提取文本成功 (${finalText.length} 字符)`, meta);
-    return finalText;
+    return { text, reasoning, error: null };
 }
 
+/**
+ * Core generation entry point.
+ */
 async function generate(context, prompt, imgPaths, modelId, meta = {}) {
     const { page, config } = context;
     const waitTimeout = config?.backend?.pool?.waitTimeout ?? 120000;
@@ -198,48 +264,102 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
 
     try {
         if (imgPaths && imgPaths.length > 0) {
-            return { error: 'Claude 网页适配器暂不支持图片输入' };
+            return { error: 'claude_text does not support image input in this build' };
         }
 
-        logger.info('适配器', '开启 Claude 新会话...', meta);
+        logger.info('claude_text', 'Opening new chat...', meta);
         await gotoWithCheck(page, TARGET_URL);
 
+        // Claude's contenteditable sometimes takes a while to mount.
         await waitForInput(page, inputLocator, { click: false, timeout: 90000 });
 
-        const modelConfig = manifest.models.find(m => m.id === modelId);
-        if (modelConfig) await selectModel(page, modelConfig, meta);
+        // Model selection
+        if (modelId) {
+            const modelConfig = manifest.models.find(m => m.id === modelId);
+            if (modelConfig?.codeName) {
+                await selectModel(page, modelConfig.codeName, meta);
+            }
+        }
 
-        logger.info('适配器', '输入提示词...', meta);
+        // Type the prompt
+        logger.info('claude_text', 'Typing prompt...', meta);
         await inputLocator.click({ force: true, timeout: 10000 });
         await humanType(page, inputLocator, prompt, { skipFocus: true });
         await sleep(300, 500);
 
-        logger.info('适配器', '发送提示词...', meta);
+        // Arm SSE listener BEFORE sending
+        logger.debug('claude_text', 'Arming SSE listener...', meta);
+        const ssePromise = waitForClaudeSSE(page, waitTimeout, meta);
+
+        // Send
+        logger.info('claude_text', 'Sending prompt...', meta);
         await clickSend(page, inputLocator, meta);
 
-        logger.info('适配器', '等待 Claude 生成结果...', meta);
-        const text = await waitForFinalText(page, waitTimeout, prompt, meta);
-
-        if (!text || !text.trim()) {
-            logger.warn('适配器', 'Claude 回复内容为空', meta);
-            return { error: 'Claude 回复内容为空；请确认已登录且账号仍有可用额度' };
+        // Wait for the full SSE body
+        let bodyBuffer;
+        try {
+            bodyBuffer = await ssePromise;
+        } catch (e) {
+            const pageError = normalizePageError(e, meta);
+            if (pageError) return pageError;
+            throw e;
         }
 
-        logger.info('适配器', `已获取 Claude 文本内容 (${text.length} 字符)`, meta);
-        return { text: text.trim() };
+        const bodyText = bodyBuffer.toString('utf-8');
+        logger.debug('claude_text', `SSE body received (${bodyBuffer.length} bytes)`, meta);
+
+        const { text, reasoning, error } = parseClaudeSSE(bodyText);
+
+        if (error) {
+            return { error: `Claude stream error: ${error}`, retryable: false };
+        }
+
+        if (!text.trim()) {
+            // DOM fallback in case the SSE shape changed
+            logger.warn('claude_text', 'SSE parse returned empty, falling back to DOM', meta);
+            try {
+                const domText = await page.evaluate(() => {
+                    const nodes = Array.from(document.querySelectorAll(
+                        '[data-testid="assistant-message"], ' +
+                        '[data-message-author-role="assistant"], ' +
+                        '.prose, .markdown'
+                    ));
+                    for (let i = nodes.length - 1; i >= 0; i--) {
+                        const t = (nodes[i].innerText || nodes[i].textContent || '').trim();
+                        if (t && t.length > 20) return t;
+                    }
+                    return '';
+                });
+                if (domText) {
+                    return { text: domText };
+                }
+            } catch (e) {
+                logger.warn('claude_text', `DOM fallback failed: ${e.message}`, meta);
+            }
+            return { error: 'Empty response from Claude — verify login and quota', retryable: true };
+        }
+
+        const result = { text: text.trim() };
+        if (reasoning.trim()) result.reasoning = reasoning.trim();
+        logger.info('claude_text', `Done (${text.length} chars, ${reasoning.length} reasoning chars)`, meta);
+        return result;
+
     } catch (err) {
         const pageError = normalizePageError(err, meta);
         if (pageError) return pageError;
-
-        logger.error('适配器', 'Claude 生成任务失败', { ...meta, error: err.message });
-        return { error: `Claude 生成任务失败: ${err.message}` };
+        logger.error('claude_text', `Generation failed: ${err.message}`, { ...meta, error: err.message });
+        return { error: `Generation failed: ${err.message}` };
     }
 }
 
+/**
+ * Adapter manifest.
+ */
 export const manifest = {
     id: 'claude_text',
-    displayName: 'Claude.ai (文本生成)',
-    description: '使用 Claude.ai 官网生成文本。需要在浏览器中登录 Claude 账号。',
+    displayName: 'Claude.ai (Text)',
+    description: 'Drives https://claude.ai/new — requires a logged-in claude.ai account. ' +
+                 'Intercepts the SSE completion stream for reliable long-output capture.',
 
     configSchema: [],
 
@@ -249,9 +369,12 @@ export const manifest = {
 
     models: [
         { id: 'claude-sonnet-5', codeName: 'Sonnet', imagePolicy: 'forbidden', type: 'text' },
-        { id: 'claude-auto', codeName: '', imagePolicy: 'forbidden', type: 'text' }
+        { id: 'claude-haiku-5',  codeName: 'Haiku',  imagePolicy: 'forbidden', type: 'text' },
+        { id: 'claude-opus-5',   codeName: 'Opus',   imagePolicy: 'forbidden', type: 'text' },
+        { id: 'claude-auto',     codeName: '',        imagePolicy: 'forbidden', type: 'text' }
     ],
 
     navigationHandlers: [],
+
     generate
 };

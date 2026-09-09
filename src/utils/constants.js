@@ -19,7 +19,7 @@ export const TIMEOUTS = {
     INPUT_WAIT: 20000,
 
     /** 导航超时（页面跳转 gotoWithCheck） */
-    NAVIGATION: 20000,
+    NAVIGATION: 60000,
 
     /** 元素滚动等待超时 (scrollToElement) */
     ELEMENT_SCROLL: 30000,

@@ -1,3 +1,4 @@
+// src/server/api/openai/parse.js
 /**
  * @fileoverview 请求解析模块
  * @description 负责解析聊天请求、提取提示词和处理图片
@@ -112,10 +113,18 @@ export async function parseRequest(data, options) {
     }
 
     // ============================================================
-    // 分支 A: 文本模型解析 (构建虚拟上下文)
+    // Branch A: Text model parsing (build virtual context)
     // ============================================================
     if (isTextMode) {
-        return await parseTextRequest(messages, tempDir, imageLimit, modelKey, isStreaming);
+        // Extract pass-through fields for adapter consumption
+        const conversationId = data.conversationId || data.metadata?.conversationId || null;
+        const jsonMode = data.json_mode === true ||
+                         data.response_format?.type === 'json_object' ||
+                         false;
+        return await parseTextRequest(
+            messages, tempDir, imageLimit, modelKey, isStreaming,
+            conversationId, jsonMode
+        );
     }
 
     // ============================================================
@@ -125,9 +134,26 @@ export async function parseRequest(data, options) {
 }
 
 /**
- * 解析文本请求 (构建虚拟上下文)
+ * Parse a text-model request.
+ *
+ * Builds a single flat prompt string from the messages[] array using XML-style
+ * section tags. XML tags are chosen over '===' separators because SOTA models
+ * (GPT-4o, Claude, Gemini, GLM) are trained on chatML/Anthropic-style formats
+ * and respect XML boundaries more reliably than plain-text separators.
+ *
+ * When jsonMode is true, a strict JSON-output directive is appended to the
+ * system instructions so the model returns parseable JSON for tool calling.
+ *
+ * @param {object[]} messages - OpenAI messages array
+ * @param {string} tempDir - Temp directory for image files
+ * @param {number} imageLimit - Max images allowed
+ * @param {string|null} modelId - Resolved model ID
+ * @param {boolean} isStreaming - Whether the client requested streaming
+ * @param {string|null} conversationId - Pass-through ID for session continuity
+ * @param {boolean} jsonMode - When true, inject strict JSON-output instructions
+ * @returns {Promise<ParseResult>}
  */
-async function parseTextRequest(messages, tempDir, imageLimit, modelId, isStreaming) {
+async function parseTextRequest(messages, tempDir, imageLimit, modelId, isStreaming, conversationId, jsonMode) {
     let systemPrompt = '';
     let historyPrompt = '';
     let currentPrompt = '';
@@ -135,7 +161,7 @@ async function parseTextRequest(messages, tempDir, imageLimit, modelId, isStream
     const imagePaths = [];
     let globalImageCount = 0;
 
-    // 辅助函数：处理单条消息内容
+    // Helper: process a single message's content into text (+ optional image files)
     async function processContent(content) {
         let textBuffer = '';
         if (typeof content === 'string') {
@@ -147,9 +173,8 @@ async function parseTextRequest(messages, tempDir, imageLimit, modelId, isStream
                 } else if (item.type === 'image_url' && item.image_url?.url) {
                     globalImageCount++;
 
-                    // 图片数量限制检查
                     if (imageLimit > 0 && globalImageCount > imageLimit) {
-                        textBuffer += `[图片${globalImageCount} (已忽略:超过限制)]`;
+                        textBuffer += `[image ${globalImageCount} (skipped: over limit)]`;
                         continue;
                     }
 
@@ -158,13 +183,12 @@ async function parseTextRequest(messages, tempDir, imageLimit, modelId, isStream
                         const imagePath = await saveBase64Image(url, tempDir);
                         if (imagePath) {
                             imagePaths.push(imagePath);
-                            // 插入占位符
-                            textBuffer += `[图片${globalImageCount}]`;
+                            textBuffer += `[image ${globalImageCount}]`;
                         } else {
-                            textBuffer += `[图片${globalImageCount} (上传失败)]`;
+                            textBuffer += `[image ${globalImageCount} (upload failed)]`;
                         }
                     } else {
-                        textBuffer += `[图片${globalImageCount} (无效链接)]`;
+                        textBuffer += `[image ${globalImageCount} (invalid URL)]`;
                     }
                 }
             }
@@ -172,17 +196,29 @@ async function parseTextRequest(messages, tempDir, imageLimit, modelId, isStream
         return textBuffer;
     }
 
-    // 1. 提取 System Prompt
+    // 1. Extract System Prompt and wrap in XML tags
     const systemMsg = messages.find(m => m.role === 'system');
     if (systemMsg) {
         const content = await processContent(systemMsg.content);
         if (content) {
-            systemPrompt = `=== 系统指令 (永远置顶) ===\n${content}\n\n`;
+            let systemContent = content;
+
+            // Inject strict JSON-output directive if requested
+            if (jsonMode) {
+                systemContent +=
+                    '\n\n<output_format requirement="strict">\n' +
+                    'You MUST respond with ONLY a valid JSON object. ' +
+                    'Do NOT wrap it in markdown code fences. ' +
+                    'Do NOT include any text before or after the JSON object.\n' +
+                    'If you cannot fulfill the request, respond with: {"error": "reason"}\n' +
+                    '</output_format>';
+            }
+
+            systemPrompt = `<system>\n${systemContent}\n</system>\n\n`;
         }
     }
 
-    // 2. 区分历史和当前消息
-    // 找到最后一条 user 消息的索引
+    // 2. Find the index of the last user message
     let lastUserIndex = -1;
     for (let i = messages.length - 1; i >= 0; i--) {
         if (messages[i].role === 'user') {
@@ -195,36 +231,34 @@ async function parseTextRequest(messages, tempDir, imageLimit, modelId, isStream
         return parseError(ERROR_CODES.NO_USER_MESSAGES);
     }
 
-    // 3. 构建历史对话 (不包含 system 和 最后一条 user)
+    // 3. Build conversation history (everything before the last user message, excluding system)
     const historyMessages = messages.filter((m, index) => {
         return m.role !== 'system' && index < lastUserIndex;
     });
 
     if (historyMessages.length > 0) {
-        historyPrompt += `=== 历史对话 (滑动窗口或摘要) ===\n`;
+        historyPrompt = `<conversation_history>\n`;
         for (const msg of historyMessages) {
-            const roleName = msg.role === 'user' ? 'User' : 'AI';
+            const roleName = msg.role === 'user' ? 'User' : 'Assistant';
             const content = await processContent(msg.content);
             historyPrompt += `${roleName}: ${content}\n`;
         }
-        historyPrompt += `\n`;
+        historyPrompt += `</conversation_history>\n\n`;
     }
 
-    // 4. 构建当前输入
+    // 4. Build the current request
     const lastUserMsg = messages[lastUserIndex];
     const currentContent = await processContent(lastUserMsg.content);
 
-    // 判断是否需要添加分割符号
     const hasContext = systemPrompt || historyPrompt;
     if (hasContext) {
-        // 有上下文，添加分割符
-        currentPrompt = `=== 当前输入 ===\nUser: ${currentContent}`;
+        currentPrompt = `<current_request>\nUser: ${currentContent}\n</current_request>`;
     } else {
-        // 没有上下文，直接使用内容
+        // No context — just the raw user message (no XML wrapper needed)
         currentPrompt = currentContent;
     }
 
-    // 5. 合并最终 Prompt
+    // 5. Combine into the final prompt that will be typed into the web UI
     const finalPrompt = systemPrompt + historyPrompt + currentPrompt;
 
     return {
@@ -234,7 +268,8 @@ async function parseTextRequest(messages, tempDir, imageLimit, modelId, isStream
             imagePaths,
             modelId,
             modelName: modelId,
-            isStreaming
+            isStreaming,
+            conversationId
         }
     };
 }

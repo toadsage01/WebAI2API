@@ -298,13 +298,6 @@ curl "http://localhost:3000/v1/cookies?name=browser_default&domain=lmarena.ai" \
 
 This project is open-sourced under the [MIT License](LICENSE).
 
-> [!CAUTION]
-> **Disclaimer**
-> 
-> This project is for educational and exchange purposes only. The author and the project are not responsible for any consequences (including but not limited to account suspension) caused by using this project. Please comply with the Terms of Service (ToS) of the relevant websites and services, and ensure proper backup of relevant data.
-
----
-
 ## 📋 Changelog
 
 View the full version history and update details at [CHANGELOG.md](CHANGELOG.md).

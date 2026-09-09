@@ -1,3 +1,4 @@
+// src/backend/adapter/deepseek_text.js
 /**
  * @fileoverview DeepSeek 文本生成适配器
  */
@@ -14,9 +15,14 @@ import {
 } from '../utils/index.js';
 import { logger } from '../../utils/logger.js';
 
-// --- 配置常量 ---
+// --- Configuration constants ---
 const TARGET_URL = 'https://chat.deepseek.com/';
 const INPUT_SELECTOR = 'textarea';
+
+// --- Session continuity cache ---
+// Maps conversationId → { page, chatUrl }
+// DeepSeek URLs look like: https://chat.deepseek.com/a/chat/s/<session_id>
+const sessionCache = new Map();
 
 /**
  * 切换功能按钮状态
@@ -84,43 +90,61 @@ async function configureModel(page, modelConfig, meta = {}) {
 async function generate(context, prompt, imgPaths, modelId, meta = {}) {
     const { page, config } = context;
     const waitTimeout = config?.backend?.pool?.waitTimeout ?? 120000;
+    const conversationId = meta.conversationId || null;
 
     try {
-        logger.info('适配器', '开启新会话...', meta);
-        await gotoWithCheck(page, TARGET_URL);
+        // --- Session continuity ---
+        const cached = conversationId ? sessionCache.get(conversationId) : null;
+        if (cached && cached.page === page) {
+            const currentUrl = page.url();
+            if (currentUrl.includes('chat.deepseek.com/a/chat/s/') && currentUrl === cached.chatUrl) {
+                logger.info('deepseek_text', 'Reusing existing chat session (same URL)', meta);
+            } else {
+                logger.info('deepseek_text', 'Navigating back to cached chat URL', { ...meta, chatUrl: cached.chatUrl });
+                await gotoWithCheck(page, cached.chatUrl);
+            }
+        } else {
+            logger.info('deepseek_text', 'Opening new chat...', meta);
+            await gotoWithCheck(page, TARGET_URL);
+        }
 
-        // 1. 等待输入框加载
+        const isSessionReuse = !!(cached && cached.page === page);
+
+        // 1. Wait for the input box to load
         await waitForInput(page, INPUT_SELECTOR, { click: false });
 
-        // 1.5 切换基础/专业模式 (Instant / Expert)
-        try {
-            const isExpert = modelId ? modelId.endsWith('-expert') : false;
-            const targetType = isExpert ? 'expert' : 'default';
-            const modeBtn = page.locator(`div[data-model-type="${targetType}"]`).first();
-            
-            if (await modeBtn.count() > 0) {
-                logger.info('适配器', `切换 ${isExpert ? 'Expert' : 'Instant'} 模式...`, meta);
-                await safeClick(page, modeBtn, { bias: 'button' });
-                await sleep(300, 500);
+        // 1.5 Switch Instant/Expert mode (skip on session reuse — already set)
+        if (!isSessionReuse) {
+            try {
+                const isExpert = modelId ? modelId.endsWith('-expert') : false;
+                const targetType = isExpert ? 'expert' : 'default';
+                const modeBtn = page.locator(`div[data-model-type="${targetType}"]`).first();
+
+                if (await modeBtn.count() > 0) {
+                    logger.info('deepseek_text', `Switching to ${isExpert ? 'Expert' : 'Instant'} mode...`, meta);
+                    await safeClick(page, modeBtn, { bias: 'button' });
+                    await sleep(300, 500);
+                }
+            } catch (e) {
+                logger.debug('deepseek_text', `Mode switch failed (some accounts may not have this): ${e.message}`, meta);
             }
-        } catch (e) {
-            logger.debug('适配器', `模式切换异常 (部分账号可能无此入口): ${e.message}`, meta);
         }
 
-        // 2. 配置模型功能 (thinking / search)
-        const modelConfig = manifest.models.find(m => m.id === modelId);
-        if (modelConfig) {
-            await configureModel(page, modelConfig, meta);
+        // 2. Configure model features (thinking / search) — skip on session reuse
+        if (!isSessionReuse) {
+            const modelConfig = manifest.models.find(m => m.id === modelId);
+            if (modelConfig) {
+                await configureModel(page, modelConfig, meta);
+            }
         }
 
-        // 3. 输入提示词
-        logger.info('适配器', '输入提示词...', meta);
+        // 3. Type the prompt
+        logger.info('deepseek_text', 'Typing prompt...', meta);
         await safeClick(page, INPUT_SELECTOR, { bias: 'input' });
         await humanType(page, INPUT_SELECTOR, prompt);
         await sleep(300, 500);
 
-        // 4. 先启动 API 监听
-        logger.debug('适配器', '启动 API 监听...', meta);
+        // 4. Arm API listener BEFORE sending
 
         let textContent = '';
         let thinkingContent = '';  // thinking 内容
@@ -253,13 +277,13 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
             }
         }, { timeout: waitTimeout });
 
-        // 5. 发送提示词
-        logger.debug('适配器', '发送提示词...', meta);
+        // 5. Send the prompt
+        logger.debug('deepseek_text', 'Sending prompt...', meta);
         await page.keyboard.press('Enter');
 
-        logger.info('适配器', '等待生成结果...', meta);
+        logger.info('deepseek_text', 'Waiting for response...', meta);
 
-        // 6. 等待 API 响应
+        // 6. Wait for the API response
         try {
             await responsePromise;
         } catch (e) {
@@ -268,30 +292,39 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
             throw e;
         }
 
-        if (!textContent || textContent.trim() === '') {
-            logger.warn('适配器', '回复内容为空', meta);
-            return { error: '回复内容为空' };
+        // --- Capture the canonical chat URL for session continuity ---
+        // DeepSeek redirects to chat.deepseek.com/a/chat/s/<session_id> after first message
+        if (conversationId) {
+            const chatUrl = page.url();
+            if (chatUrl.includes('chat.deepseek.com/a/chat/s/')) {
+                sessionCache.set(conversationId, { page, chatUrl });
+                logger.debug('deepseek_text', `Cached chat URL for conversationId=${conversationId}: ${chatUrl}`, meta);
+            }
         }
 
-        logger.info('适配器', `已获取文本内容 (${textContent.length} 字符)`, meta);
-        logger.info('适配器', '文本生成完成，任务完成', meta);
+        if (!textContent || textContent.trim() === '') {
+            logger.warn('deepseek_text', 'Response is empty', meta);
+            return { error: 'Response is empty' };
+        }
+
+        logger.info('deepseek_text', `Text received (${textContent.length} chars)`, meta);
+        logger.info('deepseek_text', 'Generation complete', meta);
 
         const trimmedThinking = thinkingContent.trim();
         const result = { text: textContent.trim() };
 
-        // 返回结果（如果有 thinking 则包含 reasoning）
+        // Include reasoning if thinking mode produced content
         if (trimmedThinking) {
-            logger.info('适配器', `已获取思考过程 (${trimmedThinking.length} 字符)`, meta);
+            logger.info('deepseek_text', `Thinking process captured (${trimmedThinking.length} chars)`, meta);
             result.reasoning = trimmedThinking;
         }
         return result;
 
     } catch (err) {
-        // 顶层错误处理
         const pageError = normalizePageError(err, meta);
         if (pageError) return pageError;
-        logger.error('适配器', '生成任务失败', { ...meta, error: err.message });
-        return { error: `生成任务失败: ${err.message}` };
+        logger.error('deepseek_text', 'Generation failed', { ...meta, error: err.message });
+        return { error: `Generation failed: ${err.message}` };
     } finally { }
 }
 

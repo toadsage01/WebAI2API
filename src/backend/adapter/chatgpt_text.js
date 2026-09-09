@@ -1,3 +1,4 @@
+// src/backend/adapter/chatgpt_text.js
 /**
  * @fileoverview ChatGPT 文本生成适配器
  */
@@ -15,9 +16,21 @@ import {
 } from '../utils/index.js';
 import { logger } from '../../utils/logger.js';
 
-// --- 配置常量 ---
-const TARGET_URL = 'https://chatgpt.com/'; // 基础URL
+// --- Configuration constants ---
+const TARGET_URL = 'https://chatgpt.com/'; // Base URL
 const INPUT_SELECTOR = '.ProseMirror';
+
+// --- Session continuity cache ---
+// Maps conversationId → { page, chatUrl }
+// When a request carries meta.conversationId, the adapter reuses the chat URL
+// from the previous turn instead of opening a new chat. This preserves the
+// web UI's own conversation history so the model sees real context, not
+// a flattened re-paste of prior turns.
+//
+// The cache is per-page (each Worker has its own page object), so we key
+// by conversationId only — the PoolManager's conversationAffinity map
+// ensures the same conversationId lands on the same Worker/page.
+const sessionCache = new Map();
 
 /**
  * 通过 UI 选择模型
@@ -98,55 +111,71 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
     const { page, config } = context;
     const waitTimeout = config?.backend?.pool?.waitTimeout ?? 120000;
     const sendBtnLocator = page.getByRole('button', { name: 'Send prompt' });
+    const conversationId = meta.conversationId || null;
 
     try {
         const useTemp = config?.backend?.adapter?.chatgpt_text?.temporaryChat || false;
-        const targetUrl = useTemp ? 'https://chatgpt.com/?temporary-chat=true' : 'https://chatgpt.com/'; // 感谢 @zhongjianhua163 提供临时对话方案
-        logger.info('适配器', '开启新会话...', meta);
-        await gotoWithCheck(page, targetUrl);
+        const targetUrl = useTemp ? 'https://chatgpt.com/?temporary-chat=true' : 'https://chatgpt.com/';
 
-        // 1. 等待输入框加载
+        // --- Session continuity ---
+        // If we have a cached chat URL for this conversationId AND the page is
+        // still on that URL, skip navigation entirely (the chat is already loaded).
+        // If we have a cached URL but the page navigated away, go back to it.
+        const cached = conversationId ? sessionCache.get(conversationId) : null;
+        if (cached && cached.page === page) {
+            const currentUrl = page.url();
+            if (currentUrl.includes('chatgpt.com/c/') && currentUrl === cached.chatUrl) {
+                logger.info('chatgpt_text', 'Reusing existing chat session (same URL)', meta);
+            } else {
+                logger.info('chatgpt_text', 'Navigating back to cached chat URL', { ...meta, chatUrl: cached.chatUrl });
+                await gotoWithCheck(page, cached.chatUrl);
+            }
+        } else {
+            logger.info('chatgpt_text', 'Opening new chat...', meta);
+            await gotoWithCheck(page, targetUrl);
+        }
+
+        // If we reused a session, we can skip model selection — the model
+        // is already set from the first turn.
+        const isSessionReuse = !!(cached && cached.page === page);
+
+        // 1. Wait for the input box to load
         await waitForInput(page, INPUT_SELECTOR, { click: false });
 
-        // 2. 选择模型
-        if (modelId) {
+        // 2. Select model (skip on session reuse — already selected)
+        if (modelId && !isSessionReuse) {
             const modelConfig = manifest.models.find(m => m.id === modelId);
             if (modelConfig && modelConfig.codeName) {
                 await selectModel(page, modelConfig.codeName, meta);
             } else {
-                logger.info('适配器', `未指定模型或未知模型 (${modelId})，跳过模型选择`, meta);
+                logger.info('chatgpt_text', `Unknown or unspecified model (${modelId}), skipping model selection`, meta);
             }
         }
 
-        // 3. 上传图片 (双击 Add files and more 按钮)
+        // 3. Upload images (double-click "Add files and more" button)
         if (imgPaths && imgPaths.length > 0) {
-            logger.info('适配器', `开始上传 ${imgPaths.length} 张图片...`, meta);
+            logger.info('chatgpt_text', `Uploading ${imgPaths.length} image(s)...`, meta);
             const expectedUploads = imgPaths.length;
             let uploadedCount = 0;
             let processedCount = 0;
 
-            logger.debug('适配器', '双击添加文件按钮...', meta);
+            logger.debug('chatgpt_text', 'Double-clicking Add files button...', meta);
             const addFilesBtn = page.getByRole('button', { name: 'Add files and more' });
 
             await uploadFilesViaChooser(page, addFilesBtn, imgPaths, {
-                clickAction: 'dblclick',  // 使用双击
+                clickAction: 'dblclick',
                 uploadValidator: (response) => {
                     const url = response.url();
                     if (response.status() === 200) {
-                        // 上传请求
                         if (url.includes('backend-api/files') && !url.includes('process_upload_stream')) {
                             uploadedCount++;
-                            logger.debug('适配器', `图片上传进度: ${uploadedCount}/${expectedUploads}`, meta);
+                            logger.debug('chatgpt_text', `Upload progress: ${uploadedCount}/${expectedUploads}`, meta);
                             return false;
                         }
-                        // 处理完成请求
                         if (url.includes('backend-api/files/process_upload_stream')) {
                             processedCount++;
-                            logger.info('适配器', `图片处理进度: ${processedCount}/${expectedUploads}`, meta);
-
-                            if (processedCount >= expectedUploads) {
-                                return true;
-                            }
+                            logger.info('chatgpt_text', `Image processing: ${processedCount}/${expectedUploads}`, meta);
+                            if (processedCount >= expectedUploads) return true;
                         }
                     }
                     return false;
@@ -154,17 +183,16 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
             }, meta);
         }
 
-        // 3. 输入提示词
-        logger.info('适配器', '输入提示词...', meta);
+        // 4. Type the prompt
+        logger.info('chatgpt_text', 'Typing prompt...', meta);
         await safeClick(page, INPUT_SELECTOR, { bias: 'input' });
         await humanType(page, INPUT_SELECTOR, prompt);
 
-        // 4. 先启动 SSE 监听，再发送提示词（避免竞态）
-        logger.info('适配器', '监听 SSE 流获取文本...', meta);
+        // 5. Arm SSE listener BEFORE sending (avoid race condition)
 
         let textContent = '';
         let isComplete = false;
-        let targetMessageId = null;  // 只追踪 channel: "final" 的消息
+        let targetMessageId = null;  // Only track channel: "final" messages
 
         const responsePromise = page.waitForResponse(async (response) => {
             const url = response.url();
@@ -177,7 +205,6 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
                 const lines = body.split('\n');
 
                 for (const line of lines) {
-                    // 跳过空行和事件行
                     if (!line.startsWith('data: ')) continue;
 
                     const dataStr = line.slice(6).trim();
@@ -189,44 +216,41 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
                     try {
                         const data = JSON.parse(dataStr);
 
-                        // 检测目标消息 (assistant 角色, channel: "final", content_type: "text")
+                        // Detect target message (assistant role, channel: "final", content_type: "text")
                         if (data.v?.message?.author?.role === 'assistant' &&
                             data.v?.message?.channel === 'final' &&
                             data.v?.message?.content?.content_type === 'text') {
                             targetMessageId = data.v.message.id;
-                            // 重置内容（即使 parts[0] 为空也要重置，清除之前 commentary 的文本）
                             const parts = data.v.message.content.parts;
                             textContent = (parts && parts[0]) || '';
                         }
 
-                        // 以下所有内容累积都必须在 targetMessageId 设置之后才执行
-                        // 避免误收 commentary / thinking 频道的内容
+                        // All content accumulation only happens after targetMessageId is set
+                        // (prevents collecting commentary / thinking channel content)
                         if (!targetMessageId) continue;
 
-                        // 累积 delta 内容 (append 操作，顶层 path)
+                        // Accumulate delta content (append operation, top-level path)
                         if (data.o === 'append' && data.p === '/message/content/parts/0' && data.v) {
                             textContent += data.v;
                         }
 
-                        // patch 操作中的 append (数组格式)
+                        // patch operation with append (array format)
                         if (Array.isArray(data.v)) {
                             for (const patch of data.v) {
                                 if (patch.o === 'append' && patch.p === '/message/content/parts/0' && patch.v) {
                                     textContent += patch.v;
                                 }
-                                // 仅在 targetMessageId 存在时检查完成
                                 if (patch.p === '/message/status' && patch.v === 'finished_successfully') {
                                     isComplete = true;
                                 }
                             }
                         }
 
-                        // message_stream_complete 表示完成
                         if (data.type === 'message_stream_complete') {
                             isComplete = true;
                         }
                     } catch {
-                        // 忽略解析错误
+                        // Ignore parse errors on individual lines
                     }
                 }
 
@@ -236,13 +260,13 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
             }
         }, { timeout: waitTimeout });
 
-        // 5. 发送提示词
-        logger.debug('适配器', '发送提示词...', meta);
+        // 6. Send the prompt
+        logger.debug('chatgpt_text', 'Sending prompt...', meta);
         await page.keyboard.press('Enter');
 
-        logger.info('适配器', '等待生成结果...', meta);
+        logger.info('chatgpt_text', 'Waiting for response...', meta);
 
-        // 6. 等待 SSE 响应完成
+        // 7. Wait for the SSE response to complete
         try {
             await responsePromise;
         } catch (e) {
@@ -251,8 +275,20 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
             throw e;
         }
 
+        // --- Capture the canonical chat URL for session continuity ---
+        // After the first response, ChatGPT redirects to chatgpt.com/c/<conversation_id>
+        // We capture this URL so subsequent turns with the same conversationId
+        // can navigate directly to this chat instead of starting fresh.
+        if (conversationId) {
+            const chatUrl = page.url();
+            if (chatUrl.includes('chatgpt.com/c/')) {
+                sessionCache.set(conversationId, { page, chatUrl });
+                logger.debug('chatgpt_text', `Cached chat URL for conversationId=${conversationId}: ${chatUrl}`, meta);
+            }
+        }
+
         if (!textContent || textContent.trim() === '') {
-            logger.warn('适配器', 'SSE 未解析到文本，尝试 DOM 回退提取...', meta);
+            logger.warn('chatgpt_text', 'SSE yielded no text, falling back to DOM extraction...', meta);
             try {
                 const domWaitTimeout = Math.min(waitTimeout, 60000);
                 const extractAssistantText = () => {
@@ -329,29 +365,28 @@ async function generate(context, prompt, imgPaths, modelId, meta = {}) {
 
                 if (domText && domText.trim()) {
                     textContent = domText.trim();
-                    logger.info('适配器', `DOM 回退提取文本成功 (${textContent.length} 字符)`, meta);
+                    logger.info('chatgpt_text', `DOM fallback succeeded (${textContent.length} chars)`, meta);
                 }
             } catch (e) {
-                logger.warn('适配器', `DOM 回退提取失败: ${e.message}`, meta);
+                logger.warn('chatgpt_text', `DOM fallback failed: ${e.message}`, meta);
             }
         }
 
         if (!textContent || textContent.trim() === '') {
-            logger.warn('适配器', '回复内容为空', meta);
-            return { error: '回复内容为空' };
+            logger.warn('chatgpt_text', 'Response is empty', meta);
+            return { error: 'Response is empty' };
         }
 
-        logger.info('适配器', `已获取文本内容 (${textContent.length} 字符)`, meta);
-        logger.info('适配器', '文本生成完成，任务完成', meta);
+        logger.info('chatgpt_text', `Text received (${textContent.length} chars)`, meta);
+        logger.info('chatgpt_text', 'Generation complete', meta);
         return { text: textContent.trim() };
 
     } catch (err) {
-        // 顶层错误处理
         const pageError = normalizePageError(err, meta);
         if (pageError) return pageError;
 
-        logger.error('适配器', '生成任务失败', { ...meta, error: err.message });
-        return { error: `生成任务失败: ${err.message}` };
+        logger.error('chatgpt_text', 'Generation failed', { ...meta, error: err.message });
+        return { error: `Generation failed: ${err.message}` };
     } finally { }
 }
 
