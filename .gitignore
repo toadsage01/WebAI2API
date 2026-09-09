@@ -3,3 +3,6 @@ data/
 test/
 config.yaml
 camoufox/
+
+webai2api/node_modules/
+webai2api/.pnpm-store/
