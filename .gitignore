@@ -6,3 +6,38 @@ camoufox/
 
 webai2api/node_modules/
 webai2api/.pnpm-store/
+
+cat >> .gitignore << 'EOF'
+
+# ===== WebAI2API (subtree) =====
+webai2api/node_modules/
+webai2api/dist/
+webai2api/build/
+webai2api/.env
+webai2api/.env.local
+webai2api/logs/
+webai2api/coverage/
+webai2api/.cache/
+webai2api/.next/
+webai2api/notebooks/
+
+# Docker volumes + browser profiles (can be GB-sized!)
+webai2api/volumes/
+webai2api/browser-data/
+webai2api/profiles/
+webai2api/.wwebjs/
+webai2api/uploads/
+
+# Built Docker images / artifacts
+webai2api/*.tar
+webai2api/*.tar.gz
+
+# ===== kairos-bridge (subtree) =====
+kairos-bridge/node_modules/
+kairos-bridge/dist/
+kairos-bridge/build/
+kairos-bridge/.env
+kairos-bridge/.env.local
+kairos-bridge/logs/
+kairos-bridge/.cache/
+EOF
