@@ -123,7 +123,7 @@ export function createOpenAIRouter(context) {
                 return;
             }
 
-            const { prompt, imagePaths, modelId, modelName, conversationId } = parseResult.data;
+            const { prompt, imagePaths, modelId, modelName, conversationId, jsonMode } = parseResult.data;
             const reasoning = data.reasoning === true;
 
             logger.info('服务器', `[队列] 请求入队: ${prompt.slice(0, 100)}...`, { id: requestId, images: imagePaths.length });
@@ -139,7 +139,8 @@ export function createOpenAIRouter(context) {
                 id: requestId,
                 isStreaming,
                 reasoning,
-                conversationId       // ← flows through to adapter via meta
+                conversationId,      // ← flows through to adapter via meta
+                jsonMode             // ← strict-output enforcement flag (adapters + queue net)
             });
 
         } catch (err) {

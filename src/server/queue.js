@@ -17,6 +17,7 @@ import {
 import { ERROR_CODES } from './errors.js';
 import { incrementSuccess, incrementFailed } from '../utils/stats.js';
 import { createRecord, updateRecord, processResponseMedia } from '../utils/history.js';
+import { enforceJsonResponse } from './utils/jsonEnforce.js';
 
 /**
  * @typedef {object} TaskContext
@@ -95,7 +96,7 @@ export function createQueueManager(queueConfig, callbacks) {
      * @param {TaskContext} task - 任务上下文
      */
     async function processTask(task) {
-        const { res, prompt, imagePaths, modelId, modelName, id, isStreaming, reasoning, conversationId } = task;
+        const { res, prompt, imagePaths, modelId, modelName, id, isStreaming, reasoning, conversationId, jsonMode } = task;
         const startTime = Date.now();
 
         logger.info('服务器', '[队列] 开始处理任务', { id, remaining: queue.length });
@@ -134,9 +135,10 @@ export function createQueueManager(queueConfig, callbacks) {
             }
 
             // 调用核心生图逻辑 (通过 Pool 分发)
-            // conversationId flows through meta → PoolManager → Worker → adapter
-            // for session continuity (sticky worker + chat URL reuse)
-            const result = await generate(poolContext, prompt, imagePaths, modelId, { id, reasoning, conversationId });
+            // conversationId + jsonMode flow through meta → PoolManager → Worker → adapter
+            // (session continuity via sticky worker + chat URL reuse; strict-output
+            // enforcement via adapter nudge + queue-side JSON salvage net)
+            const result = await generate(poolContext, prompt, imagePaths, modelId, { id, reasoning, conversationId, jsonMode });
 
             // 清除心跳
             if (heartbeatInterval) clearInterval(heartbeatInterval);
@@ -180,7 +182,20 @@ export function createQueueManager(queueConfig, callbacks) {
                 historyResponseText = result.imageUrl || '';
             } else {
                 finalContent = result.text || '生成失败';
-                historyResponseText = result.text || '';
+                // json_mode safety net: adapters try enforcement first (incl. a
+                // nudge retry on supporting platforms); this catches whatever
+                // still slips through (fences / prose wrap) WITHOUT another
+                // model call. Invalid JSON is passed through unchanged + logged.
+                if (jsonMode && finalContent && finalContent !== '生成失败') {
+                    const enforced = enforceJsonResponse(finalContent);
+                    if (enforced.valid && enforced.method !== 'as-is') {
+                        logger.info('服务器', `[json_mode] 救回 JSON (method=${enforced.method}, ${finalContent.length}→${enforced.normalized.length} chars)`, { id });
+                        finalContent = enforced.normalized;
+                    } else if (!enforced.valid) {
+                        logger.warn('服务器', `[json_mode] 响应仍非有效 JSON — 按原样传递 (前120字符: ${finalContent.slice(0, 120).replace(/\s+/g, ' ')})`, { id });
+                    }
+                }
+                historyResponseText = finalContent;
             }
 
             // 提取思考过程（如果有）

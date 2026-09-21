@@ -120,6 +120,7 @@ export async function parseRequest(data, options) {
         const conversationId = data.conversationId || data.metadata?.conversationId || null;
         const jsonMode = data.json_mode === true ||
                          data.response_format?.type === 'json_object' ||
+                         data.response_format?.type === 'json_schema' ||
                          false;
         return await parseTextRequest(
             messages, tempDir, imageLimit, modelKey, isStreaming,
@@ -198,6 +199,7 @@ async function parseTextRequest(messages, tempDir, imageLimit, modelId, isStream
 
     // 1. Extract System Prompt and wrap in XML tags
     const systemMsg = messages.find(m => m.role === 'system');
+    let hasSystemBlock = false;
     if (systemMsg) {
         const content = await processContent(systemMsg.content);
         if (content) {
@@ -215,7 +217,21 @@ async function parseTextRequest(messages, tempDir, imageLimit, modelId, isStream
             }
 
             systemPrompt = `<system>\n${systemContent}\n</system>\n\n`;
+            hasSystemBlock = true;
         }
+    }
+
+    // json_mode WITHOUT a system message: the directive must still reach the
+    // model — inject a synthetic system block (previously silently skipped,
+    // which was one source of intermittent strict-output failures).
+    if (jsonMode && !hasSystemBlock) {
+        systemPrompt =
+            '<system>\n<output_format requirement="strict">\n' +
+            'You MUST respond with ONLY a valid JSON object. ' +
+            'Do NOT wrap it in markdown code fences. ' +
+            'Do NOT include any text before or after the JSON object.\n' +
+            'If you cannot fulfill the request, respond with: {"error": "reason"}\n' +
+            '</output_format>\n</system>\n\n';
     }
 
     // 2. Find the index of the last user message
@@ -269,7 +285,11 @@ async function parseTextRequest(messages, tempDir, imageLimit, modelId, isStream
             modelId,
             modelName: modelId,
             isStreaming,
-            conversationId
+            conversationId,
+            // Propagated so the queue + adapter can enforce response-side
+            // (fence-strip / JSON extraction / nudge retry). Previously this
+            // flag died here — adapters never knew json_mode was requested.
+            jsonMode
         }
     };
 }
