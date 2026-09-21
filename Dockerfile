@@ -23,10 +23,13 @@ RUN apt-get update && apt-get install -y \
     && rm -rf /var/lib/apt/lists/*
 
 # 2. 复制依赖文件、脚本和补丁目录，然后安装
-COPY package.json pnpm-lock.yaml ./
+#    (pnpm-workspace.yaml MUST be present before install: pnpm >= 12 hard-errors
+#     with ERR_PNPM_IGNORED_BUILDS unless dependency build scripts are approved
+#     via `allowBuilds` there. pnpm pinned to major 12 for that config scheme.)
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY scripts/ ./scripts/
 COPY patches/ ./patches/
-RUN npm install -g pnpm && pnpm install --frozen-lockfile
+RUN npm install -g pnpm@12 && pnpm install --frozen-lockfile
 
 # 3. 复制源码并初始化
 COPY . .

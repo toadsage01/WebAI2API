@@ -1,5 +1,14 @@
-ignoredBuiltDependencies:
-  - better-sqlite3
-
 packages:
   - '!webui/**'
+
+# pnpm >= 12: dependency build-script approval (new key; replaces the dead
+# ignoredBuiltDependencies / onlyBuiltDependencies keys from pnpm 10/11).
+# better-sqlite3 needs its native binding; sharp verifies/links prebuilt binaries.
+allowBuilds:
+  better-sqlite3: true
+  sharp: true
+
+# pnpm 10/11 compat (ignored by pnpm 12) — keep old toolchains working too.
+onlyBuiltDependencies:
+  - better-sqlite3
+  - sharp

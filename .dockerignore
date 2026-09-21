@@ -1,0 +1,11 @@
+# runtime + host artifacts — never bake these into the image
+# (data/ holds browser profiles/logins and lives in the mounted volume;
+#  node_modules/camoufox are rebuilt inside the image)
+data/
+node_modules/
+**/node_modules/
+camoufox/
+.git/
+*.log
+.env
+.DS_Store
